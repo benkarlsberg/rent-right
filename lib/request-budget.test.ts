@@ -6,6 +6,7 @@ import { signSession } from "@/lib/crypto";
 import { createNamedUser, createUnit, type UnitInput } from "@/lib/db";
 import { handlePhone } from "@/lib/phone-api";
 import { drainRoundTrips } from "@/lib/pg";
+import { todayISO } from "@/lib/rules/dates";
 import { recordLog } from "@/lib/workflow";
 
 const auth = vi.hoisted(() => ({ authorization: "" }));
@@ -68,7 +69,7 @@ describe("tab reads", () => {
       severity: "leak",
       room: "Kitchen",
       description: "My sink is leaking",
-      eventDate: "2026-10-22",
+      eventDate: todayISO(),
       photoFileId: null,
       sendEmail: false,
       subject: "",
