@@ -1,8 +1,10 @@
 import { randomUUID } from "crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { signSession } from "@/lib/crypto";
+import { hashToken, signSession } from "@/lib/crypto";
 import { addLedger, createNamedUser, createUnit, insertLog, insertMessage, saveFile, type UnitInput } from "@/lib/db";
+import { LANDLORD_RECORD_NOTICE, landlordInviteLetter } from "@/lib/email";
 import { handlePhone } from "@/lib/phone-api";
+import { LANDLORD_INVITE_DAILY_CAP } from "@/lib/landlord-portal";
 import { getSql } from "@/lib/pg";
 
 const auth = vi.hoisted(() => ({ authorization: "" }));
@@ -22,6 +24,9 @@ vi.mock("next/headers", () => ({
 afterEach(() => {
   if (portalFlag === undefined) delete process.env.LANDLORD_PORTAL;
   else process.env.LANDLORD_PORTAL = portalFlag;
+  delete process.env.RESEND_API_KEY;
+  delete process.env.RESEND_FROM;
+  vi.restoreAllMocks();
 });
 
 function tokenFor(userId: string) {
@@ -37,7 +42,7 @@ async function api(userId: string, method: string, path: string, body?: unknown)
       headers: { authorization: auth.authorization, "content-type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
     }),
-    path.split("/").filter(Boolean),
+    path.split("?")[0].split("/").filter(Boolean),
   );
   const text = await response.text();
   return { status: response.status, json: text ? JSON.parse(text) as Record<string, unknown> : null, text };
@@ -72,15 +77,45 @@ function unitInput(street: string, landlordEmail: string): UnitInput {
   };
 }
 
+function inviteToken(link: unknown): string {
+  const value = String(link || "");
+  const token = value.split("/").pop() || "";
+  return decodeURIComponent(token);
+}
+
+async function openLandlord(email: string, name: string) {
+  const user = await createNamedUser(email, name);
+  const signup = await api(user.id, "POST", "landlord/signup", { name });
+  expect(signup.status).toBe(200);
+  expect(signup.json?.created).toBe(true);
+  return user;
+}
+
 describe("landlord access", () => {
-  it("returns 404 for landlord/me unless LANDLORD_PORTAL is exactly on", async () => {
+  it("returns 404 for landlord routes unless LANDLORD_PORTAL is exactly on", async () => {
     const suffix = randomUUID().slice(0, 8);
     const user = await createNamedUser(`flag-${suffix}@example.com`, "Ada Tenant");
+    const routes: [string, string][] = [
+      ["GET", "landlord/me"],
+      ["POST", "landlord/signup"],
+      ["GET", "landlord/properties"],
+      ["POST", "landlord/properties"],
+      ["GET", "landlord/units"],
+      ["POST", "landlord/units"],
+      ["GET", "landlord/invites"],
+      ["POST", "landlord/invites"],
+      ["GET", "landlord-invite?token=abc"],
+      ["POST", "landlord-invite/accept"],
+      ["POST", "landlord-invite/decline"],
+      ["POST", "landlord-links/opt-out"],
+    ];
     for (const value of [undefined, "", "true", "1", "ON", "On"] as const) {
       if (value === undefined) delete process.env.LANDLORD_PORTAL;
       else process.env.LANDLORD_PORTAL = value;
-      const hidden = await api(user.id, "GET", "landlord/me");
-      expect(hidden.status).toBe(404);
+      for (const [method, path] of routes) {
+        const hidden = await api(user.id, method, path, method === "POST" ? {} : undefined);
+        expect(hidden.status).toBe(404);
+      }
     }
   });
 
@@ -91,18 +126,60 @@ describe("landlord access", () => {
     const denied = await api(user.id, "GET", "landlord/me");
     expect(denied.status).toBe(403);
     expect(JSON.stringify(denied.json)).toMatch(/landlord account/i);
+    const properties = await api(user.id, "GET", "landlord/properties");
+    expect(properties.status).toBe(403);
+    expect(JSON.stringify(properties.json)).toMatch(/landlord account/i);
   });
 
-  it("keeps a linked landlord out of the home and blocks links from non-members", async () => {
+  it("signs a landlord up and hides another landlord's properties", async () => {
     process.env.LANDLORD_PORTAL = "on";
     const suffix = randomUUID().slice(0, 8);
-    const tenant = await createNamedUser(`home-${suffix}@example.com`, "Ada Tenant");
-    const landlord = await createNamedUser(`owner-${suffix}@example.com`, "Logan Owner");
-    const outsider = await createNamedUser(`other-${suffix}@example.com`, "Blair Tenant");
-    const unit = await createUnit(tenant.id, unitInput(`${suffix} Echo Park Ave`, `land-${suffix}@example.com`));
-    await createUnit(outsider.id, unitInput(`${suffix} Sunset Blvd`, `other-land-${suffix}@example.com`));
-    const fileId = await saveFile(tenant.id, unit.id, "lease.txt", "text/plain", Buffer.from("tenant-private-lease"));
-    await addLedger(tenant.id, unit.id, {
+    const first = await openLandlord(`owner-a-${suffix}@example.com`, "Logan Owner");
+    const second = await openLandlord(`owner-b-${suffix}@example.com`, "Mina Owner");
+    const again = await api(first.id, "POST", "landlord/signup", { name: "Logan Owner" });
+    expect(again.status).toBe(200);
+    expect(again.json?.created).toBe(false);
+
+    const property = await api(first.id, "POST", "landlord/properties", {
+      name: "Echo house",
+      street: `${suffix} Echo Park Ave`,
+      city: "Los Angeles",
+      region: "CA",
+      postalCode: "90026",
+    });
+    expect(property.status).toBe(200);
+    const hidden = await api(second.id, "GET", "landlord/properties");
+    expect(hidden.status).toBe(200);
+    expect(JSON.stringify(hidden.json)).not.toContain(`${suffix} Echo Park Ave`);
+    const rows = await queryAs(second.id, "select id from public.landlord_properties where landlord_user_id = $1", [first.id]);
+    expect(rows).toHaveLength(0);
+    const own = await api(first.id, "GET", "landlord/properties");
+    expect(JSON.stringify(own.json)).toContain(`${suffix} Echo Park Ave`);
+  });
+
+  it("invites a tenant, then keeps the landlord out of the home before and after acceptance", async () => {
+    process.env.LANDLORD_PORTAL = "on";
+    process.env.RESEND_API_KEY = "re_test";
+    process.env.RESEND_FROM = "Rent Right <mail@example.com>";
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValue(new Response(JSON.stringify({ id: "mail-1" }), { status: 200 }));
+    const suffix = randomUUID().slice(0, 8);
+    const street = `${suffix} Echo Park Ave`;
+    const landlord = await openLandlord(`owner-${suffix}@example.com`, "Logan Owner");
+    const tenant = await createNamedUser(`tenant-${suffix}@example.com`, "Ada Tenant");
+    const stranger = await createNamedUser(`stranger-${suffix}@example.com`, "Blair Tenant");
+    const property = await api(landlord.id, "POST", "landlord/properties", {
+      name: "Echo house",
+      street,
+      city: "Los Angeles",
+      region: "CA",
+      postalCode: "90026",
+    });
+    expect(property.status).toBe(200);
+    const landlordUnit = await api(landlord.id, "POST", "landlord/units", { propertyId: property.json?.id, unitNumber: "2" });
+    expect(landlordUnit.status).toBe(200);
+    const home = await createUnit(tenant.id, unitInput(street, landlord.email));
+    const fileId = await saveFile(tenant.id, home.id, "lease.txt", "text/plain", Buffer.from("tenant-private-lease"));
+    await addLedger(tenant.id, home.id, {
       amountCents: 180_000,
       periodStart: "2026-10-01",
       periodEnd: "2026-10-31",
@@ -112,89 +189,161 @@ describe("landlord access", () => {
       receiptFileId: null,
     });
     await insertLog({
-      unitId: unit.id,
+      unitId: home.id,
       userId: tenant.id,
       type: "repair",
       description: `Private repair ${suffix}`,
       eventDate: "2026-10-01",
     });
     await insertMessage({
-      unitId: unit.id,
+      unitId: home.id,
       userId: tenant.id,
       direction: "outbound",
       fromEmail: "relay@rentright.local",
-      toEmail: unit.landlordEmail,
+      toEmail: landlord.email,
       subject: `Leak ${suffix}`,
       body: `Private note ${suffix}`,
       deliveryStatus: "local_only",
     });
-    await getSql()`insert into landlord_accounts (user_id) values (${landlord.id})`;
-    await getSql()`
-      insert into landlord_links (unit_id, landlord_user_id, invited_email, status)
-      values (${unit.id}, ${landlord.id}, ${landlord.email}, 'active')
-    `;
 
-    const membership = await getSql()`
-      select user_id from unit_members where unit_id = ${unit.id} and user_id = ${landlord.id}
-    `;
-    expect(membership).toHaveLength(0);
+    const created = await api(landlord.id, "POST", "landlord/invites", { landlordUnitId: landlordUnit.json?.id, email: tenant.email });
+    expect(created.status).toBe(200);
+    expect(created.json?.sent).toBe(true);
+    const mailed = JSON.parse(String(fetchSpy.mock.calls[0]?.[1]?.body)) as { text: string; to: string[] };
+    expect(mailed.to).toEqual([tenant.email]);
+    expect(mailed.text).toContain(LANDLORD_RECORD_NOTICE);
+    expect(mailed.text).toContain("#opt-out");
+    const letter = landlordInviteLetter({
+      landlordName: "Logan Owner",
+      address: street,
+      joinUrl: String(created.json?.link),
+      optOutUrl: String(created.json?.optOutUrl),
+    });
+    expect(letter.text).toContain("anonymous numbers");
+    const token = inviteToken(created.json?.link);
 
-    const memberFlag = await queryAs(landlord.id, "select public.is_unit_member($1) as member", [unit.id]);
+    async function hiddenRecords() {
+      expect(await queryAs(landlord.id, "select id from public.units where id = $1", [home.id])).toHaveLength(0);
+      expect(await queryAs(landlord.id, "select id from public.log_entries where unit_id = $1", [home.id])).toHaveLength(0);
+      expect(await queryAs(landlord.id, "select id from public.messages where unit_id = $1", [home.id])).toHaveLength(0);
+      expect(await queryAs(landlord.id, "select id from public.ledger_entries where unit_id = $1", [home.id])).toHaveLength(0);
+      expect(await queryAs(landlord.id, "select id from public.files where id = $1", [fileId])).toHaveLength(0);
+    }
+    await hiddenRecords();
+    const preview = await api(stranger.id, "GET", `landlord-invite?token=${encodeURIComponent(token)}`);
+    expect(preview.status).toBe(200);
+    const previewText = JSON.stringify(preview.json);
+    expect(previewText).not.toContain(`Private repair ${suffix}`);
+    expect(previewText).not.toContain(`Private note ${suffix}`);
+    expect(previewText).not.toContain("tenant-private-lease");
+
+    const wrong = await api(stranger.id, "POST", "landlord-invite/accept", { token });
+    expect(wrong.status).toBe(403);
+    expect(JSON.stringify(wrong.json)).toContain(tenant.email);
+    expect(JSON.stringify(wrong.json)).toContain(stranger.email);
+
+    const declineInvite = await api(landlord.id, "POST", "landlord/invites", { landlordUnitId: landlordUnit.json?.id, email: `decline-${suffix}@example.com` });
+    expect(declineInvite.status).toBe(200);
+    const declineToken = inviteToken(declineInvite.json?.link);
+    const decliner = await createNamedUser(`decline-${suffix}@example.com`, "Dee Client");
+    const declined = await api(decliner.id, "POST", "landlord-invite/decline", { token: declineToken });
+    expect(declined.status).toBe(200);
+    expect(declined.json?.status).toBe("declined");
+
+    const expiredInvite = await api(landlord.id, "POST", "landlord/invites", { landlordUnitId: landlordUnit.json?.id, email: `old-${suffix}@example.com` });
+    expect(expiredInvite.status).toBe(200);
+    const expiredToken = inviteToken(expiredInvite.json?.link);
+    await getSql()`update landlord_links set expires_at = now() - interval '1 day' where token_hash = ${hashToken(expiredToken)}`;
+    const expiredUser = await createNamedUser(`old-${suffix}@example.com`, "Old Client");
+    const expired = await api(expiredUser.id, "POST", "landlord-invite/accept", { token: expiredToken });
+    expect(expired.status).toBe(400);
+    expect(JSON.stringify(expired.json)).toMatch(/expired/i);
+
+    const accepted = await api(tenant.id, "POST", "landlord-invite/accept", { token });
+    expect(accepted.status).toBe(200);
+    expect(accepted.json?.status).toBe("active");
+    expect(accepted.json?.unitId).toBe(home.id);
+    await hiddenRecords();
+    const memberFlag = await queryAs(landlord.id, "select public.is_unit_member($1) as member", [home.id]);
     expect(memberFlag[0].member).toBe(false);
-    const tenantMember = await queryAs(tenant.id, "select public.is_unit_member($1) as member", [unit.id]);
-    expect(tenantMember[0].member).toBe(true);
-    const landlordFlag = await queryAs(landlord.id, "select public.is_unit_landlord($1) as landlord", [unit.id]);
-    expect(landlordFlag[0].landlord).toBe(true);
+    const membership = await getSql()`select user_id from unit_members where unit_id = ${home.id} and user_id = ${landlord.id}`;
+    expect(membership).toHaveLength(0);
+    await getSql()`update landlord_links set expires_at = now() - interval '2 days' where id = ${String(accepted.json?.linkId)}`;
+    const stillLandlord = await queryAs(landlord.id, "select public.is_unit_landlord($1) as landlord", [home.id]);
+    expect(stillLandlord[0].landlord).toBe(true);
 
-    const units = await queryAs(landlord.id, "select id from public.units where id = $1", [unit.id]);
-    expect(units).toHaveLength(0);
-    const logs = await queryAs(landlord.id, "select id from public.log_entries where unit_id = $1", [unit.id]);
-    expect(logs).toHaveLength(0);
-    const messages = await queryAs(landlord.id, "select id from public.messages where unit_id = $1", [unit.id]);
-    expect(messages).toHaveLength(0);
-    const ledger = await queryAs(landlord.id, "select id from public.ledger_entries where unit_id = $1", [unit.id]);
-    expect(ledger).toHaveLength(0);
-    const files = await queryAs(landlord.id, "select id from public.files where id = $1", [fileId]);
-    expect(files).toHaveLength(0);
+    const invites = await api(landlord.id, "GET", "landlord/invites");
+    expect(JSON.stringify(invites.json)).not.toContain(`Private repair ${suffix}`);
+    expect(JSON.stringify(invites.json)).not.toContain(`Private note ${suffix}`);
 
-    const stored = await getSql()`
-      select
-        (select count(*)::int from log_entries where unit_id = ${unit.id}) as logs,
-        (select count(*)::int from messages where unit_id = ${unit.id}) as messages,
-        (select count(*)::int from ledger_entries where unit_id = ${unit.id}) as ledger,
-        (select count(*)::int from files where id = ${fileId}) as files
-    `;
-    expect(stored[0].logs).toBeGreaterThan(0);
-    expect(stored[0].messages).toBeGreaterThan(0);
-    expect(stored[0].ledger).toBeGreaterThan(0);
-    expect(stored[0].files).toBeGreaterThan(0);
+    const opted = await api(tenant.id, "POST", "landlord-links/opt-out", { linkId: accepted.json?.linkId });
+    expect(opted.status).toBe(200);
+    expect(opted.json?.recordConsent).toBe(false);
+    expect(opted.json?.recordOptedOutAt).toBeTruthy();
+    const consent = await getSql()`select record_consent, record_opted_out_at from landlord_links where id = ${String(accepted.json?.linkId)}`;
+    expect(consent[0].record_consent).toBe(false);
+    expect(consent[0].record_opted_out_at).toBeTruthy();
 
-    const me = await api(landlord.id, "GET", "landlord/me");
-    expect(me.status).toBe(200);
-    const meText = JSON.stringify(me.json);
-    expect(meText.toLowerCase()).not.toContain(unit.street.toLowerCase());
-    expect(meText).not.toContain(`Private repair ${suffix}`);
-    expect(meText).not.toContain(`Private note ${suffix}`);
-    expect(meText).not.toContain(tenant.email);
-    const links = me.json?.links as { unitId: string; status: string }[];
-    expect(links).toEqual([expect.objectContaining({ unitId: unit.id, status: "active" })]);
-
+    await expect(queryAs(landlord.id, "delete from public.landlord_accounts where user_id = $1", [landlord.id])).rejects.toThrow(/row-level security|permission denied/i);
+    await expect(queryAs(landlord.id, "delete from public.landlord_properties where landlord_user_id = $1", [landlord.id])).rejects.toThrow(/row-level security|permission denied/i);
+    await expect(queryAs(landlord.id, "delete from public.landlord_units where landlord_user_id = $1", [landlord.id])).rejects.toThrow(/row-level security|permission denied/i);
+    await expect(queryAs(landlord.id, "delete from public.landlord_links where landlord_user_id = $1", [landlord.id])).rejects.toThrow(/row-level security|permission denied/i);
     await expect(queryAs(
-      landlord.id,
-      "insert into public.landlord_links (unit_id, landlord_user_id, invited_email, status) values ($1, $2, $3, 'active')",
-      [unit.id, outsider.id, outsider.email],
-    )).rejects.toThrow(/row-level security/i);
-    await expect(queryAs(
-      outsider.id,
-      "insert into public.landlord_links (unit_id, landlord_user_id, invited_email, status) values ($1, $2, $3, 'active')",
-      [unit.id, outsider.id, outsider.email],
-    )).rejects.toThrow(/row-level security/i);
-
-    const created = await queryAs(
       tenant.id,
-      "insert into public.landlord_links (unit_id, landlord_user_id, invited_email, status) values ($1, $2, $3, 'active') returning id",
-      [unit.id, outsider.id, outsider.email],
-    );
-    expect(created).toHaveLength(1);
+      "insert into public.landlord_links (landlord_user_id, landlord_unit_id, invited_email, token_hash, status, expires_at) values ($1, $2, $3, $4, 'active', now() + interval '1 day')",
+      [tenant.id, landlordUnit.json?.id, tenant.email, hashToken(randomUUID())],
+    )).rejects.toThrow(/row-level security/i);
+  });
+
+  it("refuses another invite after the daily cap", async () => {
+    process.env.LANDLORD_PORTAL = "on";
+    const suffix = randomUUID().slice(0, 8);
+    const landlord = await openLandlord(`cap-${suffix}@example.com`, "Cap Owner");
+    const property = await api(landlord.id, "POST", "landlord/properties", {
+      street: `${suffix} Cap St`,
+      city: "Los Angeles",
+      region: "CA",
+      postalCode: "90026",
+    });
+    const landlordUnit = await api(landlord.id, "POST", "landlord/units", { propertyId: property.json?.id, unitNumber: "1" });
+    expect(landlordUnit.status).toBe(200);
+    for (let index = 0; index < LANDLORD_INVITE_DAILY_CAP; index += 1) {
+      await getSql()`
+        insert into landlord_links (landlord_user_id, landlord_unit_id, invited_email, token_hash, status, initiated_by, expires_at)
+        values (${landlord.id}, ${String(landlordUnit.json?.id)}, ${`cap-${index}-${suffix}@example.com`}, ${hashToken(`cap-${index}-${suffix}`)}, 'pending', 'landlord', now() + interval '14 days')
+      `;
+    }
+    const blocked = await api(landlord.id, "POST", "landlord/invites", { landlordUnitId: landlordUnit.json?.id, email: `over-${suffix}@example.com` });
+    expect(blocked.status).toBe(429);
+    expect(JSON.stringify(blocked.json)).toContain(String(LANDLORD_INVITE_DAILY_CAP));
+    expect(JSON.stringify(blocked.json)).toMatch(/24 hours/i);
+  });
+
+  it("asks the tenant to confirm when their home address does not match", async () => {
+    process.env.LANDLORD_PORTAL = "on";
+    const suffix = randomUUID().slice(0, 8);
+    const landlord = await openLandlord(`match-${suffix}@example.com`, "Logan Owner");
+    const tenant = await createNamedUser(`move-${suffix}@example.com`, "Ada Tenant");
+    await createUnit(tenant.id, unitInput(`${suffix} Sunset Blvd`, landlord.email));
+    const property = await api(landlord.id, "POST", "landlord/properties", {
+      street: `${suffix} Echo Park Ave`,
+      city: "Los Angeles",
+      region: "CA",
+      postalCode: "90026",
+    });
+    const landlordUnit = await api(landlord.id, "POST", "landlord/units", { propertyId: property.json?.id, unitNumber: "4" });
+    const created = await api(landlord.id, "POST", "landlord/invites", { landlordUnitId: landlordUnit.json?.id, email: tenant.email });
+    expect(created.status).toBe(200);
+    const token = inviteToken(created.json?.link);
+    const ask = await api(tenant.id, "POST", "landlord-invite/accept", { token });
+    expect(ask.status).toBe(409);
+    expect(JSON.stringify(ask.json)).toMatch(/do not match|does not match|Confirm/i);
+    const accepted = await api(tenant.id, "POST", "landlord-invite/accept", { token, confirmAddress: true });
+    expect(accepted.status).toBe(200);
+    expect(accepted.json?.unitId).not.toBeUndefined();
+    const members = await getSql()`select user_id from unit_members where unit_id = ${String(accepted.json?.unitId)}`;
+    expect(members.map((row) => String(row.user_id))).toEqual([tenant.id]);
+    const landlordMember = await queryAs(landlord.id, "select public.is_unit_member($1) as member", [accepted.json?.unitId]);
+    expect(landlordMember[0].member).toBe(false);
   });
 });

@@ -119,6 +119,20 @@ import { isBrandAsset, photoFilename, rejectPhotoSet } from "@/lib/message-photo
 import { askAssistant, emailLandlord, extractPdfOrText, recordLog, runLeaseReview, sampleLeaseText, saveDepositAndDeadline, type OutgoingPhoto } from "@/lib/workflow";
 import { isExpoPushToken } from "@/lib/push";
 import { inviteLetter } from "@/lib/invite-mail";
+import {
+  acceptLandlordInvite,
+  createLandlordAccount,
+  createLandlordInvite,
+  createLandlordProperty,
+  createLandlordUnit,
+  declineLandlordInvite,
+  LandlordRefusal,
+  listLandlordInvites,
+  listLandlordProperties,
+  listLandlordUnits,
+  optOutLandlordLink,
+  viewLandlordInvite,
+} from "@/lib/landlord-portal";
 
 function json(data: unknown, status = 200) {
   return Response.json(data, {
@@ -329,7 +343,7 @@ function unitLocal(unit: Unit, locale: Locale) {
 }
 
 function publicFailure(error: unknown): { message: string; status: number } {
-  if (error instanceof LandlordAccessError) return { message: error.message, status: error.status };
+  if (error instanceof LandlordAccessError || error instanceof LandlordRefusal) return { message: error.message, status: error.status };
   const raw = error instanceof Error ? error.message : "";
   if (raw === "Sign in required.") return { message: raw, status: 401 };
   if (/generativelanguage\.googleapis|api\.openai\.com|GEMINI_API|OPENAI_API/i.test(raw)) {
@@ -576,6 +590,63 @@ async function route(request: Request, path: string[]): Promise<Response> {
       name: user.name,
       links: links.map((link) => ({ id: link.id, unitId: link.unit_id, status: link.status })),
     });
+  }
+  if (method === "POST" && key === "landlord/signup") {
+    if (!landlordPortalEnabled()) return json({ error: "Not found." }, 404);
+    const user = await actor();
+    return json(await createLandlordAccount(user, await readBody(request)));
+  }
+  if (method === "GET" && key === "landlord/properties") {
+    if (!landlordPortalEnabled()) return json({ error: "Not found." }, 404);
+    const user = await requireLandlord("");
+    return json(await listLandlordProperties(user.id));
+  }
+  if (method === "POST" && key === "landlord/properties") {
+    if (!landlordPortalEnabled()) return json({ error: "Not found." }, 404);
+    const user = await requireLandlord("");
+    return json(await createLandlordProperty(user, await readBody(request)));
+  }
+  if (method === "GET" && key === "landlord/units") {
+    if (!landlordPortalEnabled()) return json({ error: "Not found." }, 404);
+    const user = await requireLandlord("");
+    return json(await listLandlordUnits(user.id));
+  }
+  if (method === "POST" && key === "landlord/units") {
+    if (!landlordPortalEnabled()) return json({ error: "Not found." }, 404);
+    const user = await requireLandlord("");
+    return json(await createLandlordUnit(user, await readBody(request)));
+  }
+  if (method === "GET" && key === "landlord/invites") {
+    if (!landlordPortalEnabled()) return json({ error: "Not found." }, 404);
+    const user = await requireLandlord("");
+    return json(await listLandlordInvites(user.id));
+  }
+  if (method === "POST" && key === "landlord/invites") {
+    if (!landlordPortalEnabled()) return json({ error: "Not found." }, 404);
+    const user = await requireLandlord("");
+    return json(await createLandlordInvite(user, await readBody(request)));
+  }
+  if (method === "GET" && key === "landlord-invite") {
+    if (!landlordPortalEnabled()) return json({ error: "Not found." }, 404);
+    const token = new URL(request.url).searchParams.get("token")?.trim() ?? "";
+    return json(await viewLandlordInvite(token));
+  }
+  if (method === "POST" && key === "landlord-invite/accept") {
+    if (!landlordPortalEnabled()) return json({ error: "Not found." }, 404);
+    const user = await actor();
+    const result = await acceptLandlordInvite(user, await readBody(request));
+    if ("needsConfirm" in result) return json(result, 409);
+    return json(result);
+  }
+  if (method === "POST" && key === "landlord-invite/decline") {
+    if (!landlordPortalEnabled()) return json({ error: "Not found." }, 404);
+    const user = await actor();
+    return json(await declineLandlordInvite(user, await readBody(request)));
+  }
+  if (method === "POST" && key === "landlord-links/opt-out") {
+    if (!landlordPortalEnabled()) return json({ error: "Not found." }, 404);
+    const user = await actor();
+    return json(await optOutLandlordLink(user, await readBody(request)));
   }
   if (method === "GET" && key === "dates") return json(await datesPayload());
   if (method === "POST" && path[0] === "dates" && path[1]) {
