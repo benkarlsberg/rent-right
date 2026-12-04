@@ -7,6 +7,7 @@ import { runChatTurn } from "@/lib/chat-turn";
 import { landlordSaysFixed, resolveRepair, reopenRepair } from "@/lib/issues";
 import { handlePhone } from "@/lib/phone-api";
 import { packetLines } from "@/lib/packet";
+import { todayISO } from "@/lib/rules/dates";
 import { emailLandlord, recordLog } from "@/lib/workflow";
 
 const auth = vi.hoisted(() => ({ authorization: "" }));
@@ -145,7 +146,7 @@ describe("resolving a request", () => {
       severity: "leak",
       room: "Kitchen",
       description: "Kitchen sink leak.",
-      eventDate: "2026-10-20",
+      eventDate: todayISO(),
       photoFileId: null,
       sendEmail: false,
       subject: "",
