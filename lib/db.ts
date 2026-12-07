@@ -1889,6 +1889,7 @@ export async function deleteUserAccount(userId: string): Promise<void> {
 }
 
 async function deleteUnit(unitId: string) {
+  await run("select public.archive_landlord_record(?)", [unitId]);
   const files = await all<{ id: string }>("select id from files where unit_id = ?", [unitId]);
   for (const file of files) await deleteBlob(file.id);
   await run("delete from files where unit_id = ?", [unitId]);

@@ -152,6 +152,57 @@ export async function lookupProviderDelivery(providerId: string): Promise<{ stat
   }
 }
 
+export const LANDLORD_RECORD_NOTICE = "By default, your repair and deposit activity counts toward this landlord's service record as anonymous numbers.";
+
+export function landlordInviteLetter(input: { landlordName: string; address: string; joinUrl: string; optOutUrl: string }): { subject: string; text: string } {
+  const name = input.landlordName.trim() || "Your landlord";
+  return {
+    subject: `${name} invited you to a home on Rent Right`,
+    text: [
+      `${name} invited you to the home at ${input.address}.`,
+      "",
+      `Open this link to accept or decline: ${input.joinUrl}`,
+      "",
+      LANDLORD_RECORD_NOTICE,
+      `Opt out: ${input.optOutUrl}`,
+      "",
+      "The link works for 14 days. Nothing is linked until you accept.",
+      "",
+      "General information, not legal advice.",
+    ].join("\n"),
+  };
+}
+
+export async function sendLandlordInvite(to: string, subject: string, text: string): Promise<{ sent: boolean; detail: string }> {
+  if (!process.env.RESEND_API_KEY || !process.env.RESEND_FROM) {
+    return { sent: false, detail: "The invite email was not sent because RESEND_API_KEY or RESEND_FROM is not set." };
+  }
+  try {
+    const response = await fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${process.env.RESEND_API_KEY}`,
+        "content-type": "application/json",
+      },
+      body: JSON.stringify({
+        from: process.env.RESEND_FROM,
+        to: [to],
+        subject,
+        text,
+      }),
+    });
+    if (!response.ok) {
+      const json = (await response.json().catch(() => ({}))) as { message?: unknown };
+      const message = typeof json.message === "string" && json.message.trim() ? json.message.trim() : `Email provider returned ${response.status}.`;
+      return { sent: false, detail: `The invite email was not sent: ${message.slice(0, 300)}` };
+    }
+    return { sent: true, detail: "The invite email was accepted by the email provider." };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : "Email send failed.";
+    return { sent: false, detail: `The invite email was not sent: ${message}` };
+  }
+}
+
 export async function sendTenantEmail(to: string, subject: string, text: string, html?: string): Promise<boolean> {
   if (!process.env.RESEND_API_KEY || !process.env.RESEND_FROM) return false;
   try {
