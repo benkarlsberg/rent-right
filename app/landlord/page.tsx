@@ -34,6 +34,7 @@ export default function LandlordPage() {
   const [unit, setUnit] = useState({ propertyId: "", unitNumber: "" });
   const [invite, setInvite] = useState({ landlordUnitId: "", email: "" });
   const [lastInvite, setLastInvite] = useState<Json | null>(null);
+  const [record, setRecord] = useState<Json | null>(null);
 
   useEffect(() => {
     const saved = sessionStorage.getItem("rr_landlord_token") || "";
@@ -45,26 +46,30 @@ export default function LandlordPage() {
       setPortal("on");
       if (!saved) return;
       setToken(saved);
-      const [props, unitRows, inviteRows] = await Promise.all([
+      const [props, unitRows, inviteRows, recordRow] = await Promise.all([
         call(saved, "GET", "landlord/properties"),
         call(saved, "GET", "landlord/units"),
         call(saved, "GET", "landlord/invites"),
+        call(saved, "GET", "landlord/record"),
       ]);
       if (props.status === 200) setProperties((props.json.properties as Json[]) || []);
       if (unitRows.status === 200) setUnits((unitRows.json.units as Json[]) || []);
       if (inviteRows.status === 200) setInvites((inviteRows.json.invites as Json[]) || []);
+      if (recordRow.status === 200) setRecord(recordRow.json);
     }).catch(() => setError("The landlord page could not reach the server."));
   }, []);
 
   async function refresh(nextToken: string) {
-    const [props, unitRows, inviteRows] = await Promise.all([
+    const [props, unitRows, inviteRows, recordRow] = await Promise.all([
       call(nextToken, "GET", "landlord/properties"),
       call(nextToken, "GET", "landlord/units"),
       call(nextToken, "GET", "landlord/invites"),
+      call(nextToken, "GET", "landlord/record"),
     ]);
     if (props.status === 200) setProperties((props.json.properties as Json[]) || []);
     if (unitRows.status === 200) setUnits((unitRows.json.units as Json[]) || []);
     if (inviteRows.status === 200) setInvites((inviteRows.json.invites as Json[]) || []);
+    if (recordRow.status === 200) setRecord(recordRow.json);
     const problem = [props, unitRows, inviteRows].find((item) => item.status !== 200);
     if (problem) setError(String(problem.json.error || "The landlord lists could not be loaded."));
   }
@@ -131,6 +136,17 @@ export default function LandlordPage() {
       return;
     }
     setMessage("Unit saved.");
+    await refresh(token);
+  }
+
+  async function endLink(linkId: string) {
+    setError("");
+    const result = await call(token, "POST", "landlord-links/end", { linkId });
+    if (result.status !== 200) {
+      setError(String(result.json.error || "The link was not ended."));
+      return;
+    }
+    setMessage("The link is ended. Past service-record counts stay.");
     await refresh(token);
   }
 
@@ -231,10 +247,29 @@ export default function LandlordPage() {
                 <li key={String(item.id)} className="mt-2">
                   {String(item.invitedEmail)} — {String(item.status)}
                   {item.address ? ` — ${String(item.address)}` : ""}
+                  {item.status === "active" ? (
+                    <button className="btn btn-ghost ml-2" type="button" onClick={() => void endLink(String(item.id))}>End link</button>
+                  ) : null}
                 </li>
               ))}
             </ul>
           </form>
+
+          {record ? (
+            <section className="card p-5">
+              <h2 className="text-2xl">Service record</h2>
+              <p className="mt-2 text-sm">These are counts only. No names, no star rating.</p>
+              {record.publicReady === false ? <p className="note-gold mt-3">{String(record.message)}</p> : null}
+              <p className="mt-3 text-sm">Repairs: {String(record.repairCount)} across {String(record.tenancyCount)} tenancies. Tenants confirmed {String(record.repairsFixed)} fixed.</p>
+              <p className="mt-2 text-sm">
+                {record.responseMedianSeconds == null
+                  ? "No first response is logged yet."
+                  : `Median first response ${Math.round(Number(record.responseMedianSeconds) / 60)} minutes. Average ${Math.round(Number(record.responseAvgSeconds) / 60)} minutes.`}
+              </p>
+              {record.depositReturns ? <p className="mt-2 text-sm">Deposit returns on time: {String((record.depositReturns as Json).onTime)} of {String((record.depositReturns as Json).total)}.</p> : null}
+              {record.landlordId ? <p className="mt-3 text-sm"><a className="underline" href={`/landlord/record/${String(record.landlordId)}`}>Public service record</a></p> : null}
+            </section>
+          ) : null}
         </div>
       )}
     </main>

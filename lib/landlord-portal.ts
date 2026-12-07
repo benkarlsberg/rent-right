@@ -9,6 +9,8 @@ import { all, one, run, withActor } from "@/lib/pg";
 import { appUrl } from "@/lib/text";
 
 export const LANDLORD_INVITE_DAILY_CAP = 20;
+export const NOT_ENOUGH_HISTORY = "not enough history yet";
+const RECORD_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 const INVITE_DAYS = 14;
 
 export class LandlordRefusal extends Error {
@@ -469,4 +471,91 @@ export async function optOutLandlordLink(user: User, input: Record<string, unkno
     [linkId],
   ));
   return { linkId, recordConsent: false, recordOptedOutAt: fresh?.record_opted_out_at ?? new Date().toISOString() };
+}
+
+type ServiceRow = {
+  repair_count: number | null;
+  tenancy_count: number | null;
+  response_count: number | null;
+  response_avg_seconds: number | string | null;
+  response_median_seconds: number | string | null;
+  repairs_fixed: number | null;
+  deposit_total: number | null;
+  deposit_on_time: number | null;
+  public_ready?: boolean;
+};
+
+function asNumber(value: number | string | null | undefined): number | null {
+  if (value == null || value === "") return null;
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : null;
+}
+
+function serviceStats(row: ServiceRow) {
+  const depositTotal = asNumber(row.deposit_total) ?? 0;
+  return {
+    repairCount: asNumber(row.repair_count) ?? 0,
+    tenancyCount: asNumber(row.tenancy_count) ?? 0,
+    responseCount: asNumber(row.response_count) ?? 0,
+    responseAvgSeconds: asNumber(row.response_avg_seconds),
+    responseMedianSeconds: asNumber(row.response_median_seconds),
+    repairsFixed: asNumber(row.repairs_fixed) ?? 0,
+    depositReturns: depositTotal > 0
+      ? { onTime: asNumber(row.deposit_on_time) ?? 0, total: depositTotal }
+      : null,
+  };
+}
+
+const RECORD_COLUMNS = `repair_count, tenancy_count, response_count, response_avg_seconds, response_median_seconds,
+  repairs_fixed, deposit_total, deposit_on_time`;
+
+export async function ownLandlordRecord(user: User) {
+  const row = await one<ServiceRow>(
+    `select ${RECORD_COLUMNS} from public.landlord_service_record_own()`,
+  );
+  if (!row) throw new Error("This landlord record could not be calculated.");
+  const stats = serviceStats(row);
+  const publicReady = stats.repairCount >= 3 && stats.tenancyCount >= 2;
+  return {
+    landlordId: user.id,
+    publicReady,
+    ...(publicReady ? {} : { message: NOT_ENOUGH_HISTORY }),
+    ...stats,
+  };
+}
+
+export async function publicLandlordRecord(id: string) {
+  if (!RECORD_ID.test(id)) throw new LandlordRefusal("That landlord record id is not valid.", 400);
+  const account = await withActor(null, () => one<{ user_id: string }>(
+    "select user_id::text as user_id from landlord_accounts where user_id = ?",
+    [id],
+  ));
+  if (!account) throw new LandlordRefusal("This landlord record was not found.", 404);
+  const row = await withActor(null, () => one<ServiceRow>(
+    `select public_ready, ${RECORD_COLUMNS} from public.landlord_service_record_public(?)`,
+    [id],
+  ));
+  if (!row || row.public_ready !== true) {
+    return { publicReady: false as const, message: NOT_ENOUGH_HISTORY };
+  }
+  return { publicReady: true as const, ...serviceStats(row) };
+}
+
+export async function endLandlordLink(user: User, input: Record<string, unknown>) {
+  const linkId = typeof input.linkId === "string" ? input.linkId.trim() : "";
+  if (!linkId) throw new Error("Choose the landlord link to end.");
+  const row = await one<{ id: string; status: string }>(
+    "select id::text as id, status from landlord_links where id = ? and landlord_user_id = ?",
+    [linkId, user.id],
+  );
+  if (!row) throw new LandlordRefusal("That link is not on this landlord account.");
+  if (row.status === "ended") throw new Error("This link is already ended.");
+  if (row.status !== "active") throw new Error(`Only an active link can be ended. This link is ${row.status}.`);
+  const saved = await run(
+    "update landlord_links set status = 'ended', ended_at = now(), updated_at = now() where id = ? and landlord_user_id = ? and status = 'active'",
+    [linkId, user.id],
+  );
+  if (!saved.changes) throw new Error("This link was not ended because it is no longer active.");
+  const fresh = await one<{ ended_at: string }>("select ended_at from landlord_links where id = ?", [linkId]);
+  return { status: "ended" as const, linkId, endedAt: fresh?.ended_at ?? null };
 }

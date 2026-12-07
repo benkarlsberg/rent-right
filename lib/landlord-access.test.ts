@@ -1,10 +1,10 @@
 import { randomUUID } from "crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { hashToken, signSession } from "@/lib/crypto";
-import { addLedger, createNamedUser, createUnit, insertLog, insertMessage, saveFile, type UnitInput } from "@/lib/db";
+import { addLedger, createNamedUser, createUnit, deleteUserAccount, insertDeadline, insertLog, insertMessage, saveFile, type UnitInput } from "@/lib/db";
 import { LANDLORD_RECORD_NOTICE, landlordInviteLetter } from "@/lib/email";
 import { handlePhone } from "@/lib/phone-api";
-import { LANDLORD_INVITE_DAILY_CAP } from "@/lib/landlord-portal";
+import { LANDLORD_INVITE_DAILY_CAP, NOT_ENOUGH_HISTORY } from "@/lib/landlord-portal";
 import { getSql } from "@/lib/pg";
 
 const auth = vi.hoisted(() => ({ authorization: "" }));
@@ -108,6 +108,9 @@ describe("landlord access", () => {
       ["POST", "landlord-invite/accept"],
       ["POST", "landlord-invite/decline"],
       ["POST", "landlord-links/opt-out"],
+      ["POST", "landlord-links/end"],
+      ["GET", "landlord/record"],
+      ["GET", "landlord/record/11111111-1111-4111-8111-111111111111"],
     ];
     for (const value of [undefined, "", "true", "1", "ON", "On"] as const) {
       if (value === undefined) delete process.env.LANDLORD_PORTAL;
@@ -346,4 +349,162 @@ describe("landlord access", () => {
     const landlordMember = await queryAs(landlord.id, "select public.is_unit_member($1) as member", [accepted.json?.unitId]);
     expect(landlordMember[0].member).toBe(false);
   });
+
+  it("publishes a service record only after 3 repairs across 2 tenancies, and ending a link keeps the counts", async () => {
+    process.env.LANDLORD_PORTAL = "on";
+    const suffix = randomUUID().slice(0, 8);
+    const landlord = await openLandlord(`record-${suffix}@example.com`, "Logan Owner");
+    const early = await api(landlord.id, "GET", "landlord/record");
+    expect(early.status).toBe(200);
+    expect(early.json?.message).toBe(NOT_ENOUGH_HISTORY);
+    expect(early.json?.publicReady).toBe(false);
+    const hidden = await api(landlord.id, "GET", `landlord/record/${landlord.id}`);
+    expect(hidden.status).toBe(200);
+    expect(hidden.json).toEqual({ publicReady: false, message: NOT_ENOUGH_HISTORY });
+    const missing = await api(landlord.id, "GET", "landlord/record/11111111-1111-4111-8111-111111111111");
+    expect(missing.status).toBe(404);
+    expect(JSON.stringify(missing.json)).toMatch(/not found/i);
+    const badId = await api(landlord.id, "GET", "landlord/record/not-an-id");
+    expect(badId.status).toBe(400);
+    expect(JSON.stringify(badId.json)).toMatch(/not valid/i);
+
+    const first = await linkedHome(landlord.id, suffix, "Oak", `oak-${suffix}@example.com`);
+    const second = await linkedHome(landlord.id, suffix, "Pine", `pine-${suffix}@example.com`);
+    const opted = await linkedHome(landlord.id, suffix, "Elm", `elm-${suffix}@example.com`);
+    await repair(first.tenant.id, first.home.id, "2026-06-01T00:00:00.000Z", 1000, true);
+    await repair(first.tenant.id, first.home.id, "2026-06-02T00:00:00.000Z", 3000, false);
+    await repair(second.tenant.id, second.home.id, "2026-06-03T00:00:00.000Z", 2000, false);
+    await repair(opted.tenant.id, opted.home.id, "2026-06-04T00:00:00.000Z", 9000, true);
+    await insertDeadline({
+      unitId: first.home.id,
+      ruleId: "CA-CC-1950.5",
+      kind: "deposit",
+      anchorDate: "2026-06-01",
+      dueDate: "2026-06-22",
+      explanation: "Deposit accounting.",
+      explanationEs: "Depósito.",
+      computation: "2026-06-01 + 21 days",
+      sourceId: null,
+      status: "done",
+      unsure: false,
+    });
+    await insertDeadline({
+      unitId: second.home.id,
+      ruleId: "CA-CC-1950.5",
+      kind: "deposit",
+      anchorDate: "2026-06-03",
+      dueDate: "2026-06-24",
+      explanation: "Deposit accounting.",
+      explanationEs: "Depósito.",
+      computation: "2026-06-03 + 21 days",
+      sourceId: null,
+      status: "open",
+      unsure: false,
+    });
+    const optedOut = await api(opted.tenant.id, "POST", "landlord-links/opt-out", { linkId: opted.linkId });
+    expect(optedOut.status).toBe(200);
+
+    const own = await api(landlord.id, "GET", "landlord/record");
+    expect(own.status).toBe(200);
+    expect(own.json?.publicReady).toBe(true);
+    expect(own.json?.repairCount).toBe(3);
+    expect(own.json?.tenancyCount).toBe(2);
+    expect(own.json?.responseMedianSeconds).toBe(2000);
+    expect(own.json?.responseAvgSeconds).toBe(2000);
+    expect(own.json?.repairsFixed).toBe(1);
+    expect(own.json?.depositReturns).toEqual({ onTime: 1, total: 2 });
+    expect(JSON.stringify(own.json)).not.toMatch(/star/i);
+    const direct = await getSql()`select repair_count, response_median_seconds from public.landlord_service_record(${landlord.id}::uuid)`;
+    expect(Number(direct[0].repair_count)).toBe(3);
+    expect(Number(direct[0].response_median_seconds)).toBe(2000);
+
+    const published = await api(landlord.id, "GET", `landlord/record/${landlord.id}`);
+    expect(published.status).toBe(200);
+    expect(published.json?.repairCount).toBe(3);
+    expect(JSON.stringify(published.json)).not.toContain(first.tenant.email);
+    expect(JSON.stringify(published.json)).not.toContain(first.street);
+
+    const before = await getSql()`select count(*)::int as n from landlord_links where landlord_user_id = ${landlord.id}`;
+    const ended = await api(landlord.id, "POST", "landlord-links/end", { linkId: first.linkId });
+    expect(ended.status).toBe(200);
+    expect(ended.json?.status).toBe("ended");
+    expect(ended.json?.endedAt).toBeTruthy();
+    const after = await getSql()`select count(*)::int as n from landlord_links where landlord_user_id = ${landlord.id}`;
+    expect(after[0].n).toBe(before[0].n);
+    const seen = await api(first.tenant.id, "GET", `landlord-invite?token=${encodeURIComponent(first.token)}`);
+    expect(seen.json?.status).toBe("ended");
+    const still = await api(landlord.id, "GET", "landlord/record");
+    expect(still.json?.repairCount).toBe(3);
+    expect(still.json?.depositReturns).toEqual({ onTime: 1, total: 2 });
+    const membership = await getSql()`select user_id from unit_members where user_id = ${landlord.id}`;
+    expect(membership).toHaveLength(0);
+
+    const pending = await api(landlord.id, "POST", "landlord/invites", {
+      landlordUnitId: first.landlordUnitId,
+      email: `wait-${suffix}@example.com`,
+    });
+    expect(pending.status).toBe(200);
+    const refused = await api(landlord.id, "POST", "landlord-links/end", { linkId: pending.json?.id });
+    expect(refused.status).toBe(400);
+    expect(JSON.stringify(refused.json)).toMatch(/pending/i);
+
+    await deleteUserAccount(second.tenant.id);
+    const kept = await api(landlord.id, "GET", `landlord/record/${landlord.id}`);
+    expect(kept.status).toBe(200);
+    expect(kept.json?.repairCount).toBe(3);
+    expect(kept.json?.tenancyCount).toBe(2);
+    const keptText = JSON.stringify(kept.json);
+    expect(keptText).not.toContain(second.tenant.email);
+    expect(keptText).not.toContain(second.street);
+    expect(keptText).not.toContain("Pine");
+  });
 });
+
+async function linkedHome(landlordId: string, suffix: string, label: string, email: string) {
+  const street = `${suffix} ${label} St`;
+  const property = await api(landlordId, "POST", "landlord/properties", {
+    name: label,
+    street,
+    city: "Los Angeles",
+    region: "CA",
+    postalCode: "90026",
+  });
+  expect(property.status).toBe(200);
+  const landlordUnit = await api(landlordId, "POST", "landlord/units", { propertyId: property.json?.id, unitNumber: "2" });
+  expect(landlordUnit.status).toBe(200);
+  const tenant = await createNamedUser(email, label);
+  const home = await createUnit(tenant.id, unitInput(street, `desk-${label}-${suffix}@example.com`));
+  const created = await api(landlordId, "POST", "landlord/invites", { landlordUnitId: landlordUnit.json?.id, email: tenant.email });
+  expect(created.status).toBe(200);
+  const token = inviteToken(created.json?.link);
+  const accepted = await api(tenant.id, "POST", "landlord-invite/accept", { token });
+  expect(accepted.status, JSON.stringify(accepted.json)).toBe(200);
+  return { tenant, home, token, linkId: String(accepted.json?.linkId), street, landlordUnitId: String(landlordUnit.json?.id) };
+}
+
+async function repair(tenantId: string, unitId: string, at: string, replySeconds: number, fixed: boolean) {
+  const entry = await insertLog({
+    unitId,
+    userId: tenantId,
+    type: "repair",
+    description: "The sink leaks",
+    eventDate: at.slice(0, 10),
+    createdAt: at,
+  });
+  await insertMessage({
+    unitId,
+    userId: null,
+    logEntryId: entry.id,
+    direction: "inbound",
+    fromEmail: "landlord@example.com",
+    toEmail: "tenant@example.com",
+    subject: "Reply",
+    body: "I will look at the sink.",
+    deliveryStatus: "local_only",
+    createdAt: new Date(Date.parse(at) + replySeconds * 1000).toISOString(),
+  });
+  if (fixed) {
+    await getSql()`update log_entries set status = 'resolved', resolved_by = 'tenant', resolved_at = ${at}::timestamptz where id = ${entry.id}`;
+  }
+  return entry;
+}

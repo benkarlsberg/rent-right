@@ -126,11 +126,14 @@ import {
   createLandlordProperty,
   createLandlordUnit,
   declineLandlordInvite,
+  endLandlordLink,
   LandlordRefusal,
   listLandlordInvites,
   listLandlordProperties,
   listLandlordUnits,
   optOutLandlordLink,
+  ownLandlordRecord,
+  publicLandlordRecord,
   viewLandlordInvite,
 } from "@/lib/landlord-portal";
 
@@ -647,6 +650,20 @@ async function route(request: Request, path: string[]): Promise<Response> {
     if (!landlordPortalEnabled()) return json({ error: "Not found." }, 404);
     const user = await actor();
     return json(await optOutLandlordLink(user, await readBody(request)));
+  }
+  if (method === "POST" && key === "landlord-links/end") {
+    if (!landlordPortalEnabled()) return json({ error: "Not found." }, 404);
+    const user = await requireLandlord("");
+    return json(await endLandlordLink(user, await readBody(request)));
+  }
+  if (method === "GET" && key === "landlord/record") {
+    if (!landlordPortalEnabled()) return json({ error: "Not found." }, 404);
+    const user = await requireLandlord("");
+    return json(await ownLandlordRecord(user));
+  }
+  if (method === "GET" && path[0] === "landlord" && path[1] === "record" && path[2] && !path[3]) {
+    if (!landlordPortalEnabled()) return json({ error: "Not found." }, 404);
+    return json(await publicLandlordRecord(path[2]));
   }
   if (method === "GET" && key === "dates") return json(await datesPayload());
   if (method === "POST" && path[0] === "dates" && path[1]) {
